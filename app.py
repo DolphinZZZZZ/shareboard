@@ -41,6 +41,9 @@ MAX_UPLOAD = MAX_FILE + 1024 * 1024
 MAX_BOARDS = 100
 MAX_BOARD_NAME = 40
 MAX_HISTORY = 200
+RANDOM_KEY_BYTES = 18
+RANDOM_KEY_ATTEMPTS = 8
+RANDOM_KEY_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 
 ID_RE = re.compile(r"[0-9a-f]{32}")
 BOARD_ID_RE = re.compile(r"[0-9a-f]{16}")
@@ -163,7 +166,7 @@ textarea {
 #history { list-style: none; padding: 0; margin: 8px 0 0; }
 #history li, #key-list li { padding: 6px 0; border-top: 1px solid var(--line); }
 #key-list { list-style: none; padding: 0; margin: 8px 0 0; }
-#new-key {
+#new-key, #random-key {
   flex: 1;
   min-width: 8rem;
   border: 1px solid var(--line);
@@ -238,7 +241,14 @@ textarea {
     </div>
     <div class="row">
       <input id="new-key" type="password" maxlength="200" placeholder="新密钥" autocomplete="off">
-      <button id="add-key" type="button">增加密钥</button>
+      <div class="actions">
+        <button id="add-key" type="button">增加密钥</button>
+        <button id="add-random-key" type="button">新增随机密钥</button>
+      </div>
+    </div>
+    <div id="random-key-box" class="row" hidden>
+      <input id="random-key" type="text" readonly autocomplete="off" spellcheck="false">
+      <button id="copy-random-key" type="button">复制</button>
     </div>
     <p id="key-status" class="hint"></p>
     <ul id="key-list"></ul>
@@ -599,6 +609,43 @@ document.getElementById("add-key").addEventListener("click", async function () {
     keyStatusEl.textContent = "已增加";
   } catch (err) {
     keyStatusEl.textContent = err.message;
+  }
+});
+
+document.getElementById("add-random-key").addEventListener("click", async function () {
+  const field = document.getElementById("random-key");
+  if (field.value && !window.confirm("再生成一个？当前显示的明文会从页面上清掉，已经保存的密钥仍然有效。")) return;
+  keyStatusEl.textContent = "正在生成…";
+  try {
+    const res = await fetch("/api/keys/random", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: "{}"
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "生成失败");
+    if (typeof data.key !== "string" || !data.key) throw new Error("没有返回密钥");
+    field.value = data.key;
+    document.getElementById("random-key-box").hidden = false;
+    field.focus();
+    field.select();
+    renderKeys(data.keys || []);
+    keyStatusEl.textContent = "已生成。这个明文只显示这一次，请马上复制。";
+  } catch (err) {
+    keyStatusEl.textContent = err.message;
+  }
+});
+
+document.getElementById("copy-random-key").addEventListener("click", async function () {
+  const value = document.getElementById("random-key").value;
+  if (!value) return;
+  try {
+    await navigator.clipboard.writeText(value);
+    keyStatusEl.textContent = "已复制。刷新后只看得到打码。";
+  } catch (err) {
+    document.getElementById("random-key").focus();
+    document.getElementById("random-key").select();
+    keyStatusEl.textContent = "复制失败，请手动选择上面的密钥";
   }
 });
 
@@ -1376,6 +1423,27 @@ def add_account(raw):
         return accounts_public()
 
 
+def add_random_account():
+    with AUTH_LOCK:
+        for _ in range(RANDOM_KEY_ATTEMPTS):
+            raw = secrets.token_urlsafe(RANDOM_KEY_BYTES)
+            if len(raw) != 24 or any(ch not in RANDOM_KEY_CHARS for ch in raw):
+                continue
+            if find_account_by_key(raw) is not None:
+                continue
+            ACCOUNTS.append({
+                "id": secrets.token_hex(8),
+                "key": raw,
+                "admin": False,
+                "enabled": True,
+                "created_at": now_iso(),
+            })
+            save_accounts()
+            rebuild_tokens()
+            return raw, accounts_public()
+        raise ValueError("暂时无法生成不重复的密钥")
+
+
 def disable_account(account_id):
     with AUTH_LOCK:
         target = None
@@ -1749,6 +1817,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(200, {"keys": listed})
 
+    def _add_random_key(self):
+        if self._require_admin() is None:
+            return
+        try:
+            raw, listed = add_random_account()
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)})
+            return
+        self._json(200, {"key": raw, "keys": listed})
+
     def _disable_key(self, path):
         if self._require_admin() is None:
             return
@@ -1848,6 +1926,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self._authed():
             self._deny()
+            return
+        if path == "/api/keys/random":
+            self._add_random_key()
             return
         if path == "/api/keys":
             self._add_key()

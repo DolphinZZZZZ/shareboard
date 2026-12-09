@@ -9,3 +9,4 @@ sessions.json
 banlist.txt
 fail2ban-banned.txt
 state.json
+files/
