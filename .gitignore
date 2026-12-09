@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+data/
+access.key
+auth.secret
+auth.log
+banlist.txt
+fail2ban-banned.txt
+state.json

@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the share board fail2ban ban list
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
