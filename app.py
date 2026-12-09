@@ -22,6 +22,8 @@ ROOT = Path(os.environ.get("SHAREBOARD_ROOT", "/var/lib/shareboard"))
 FILES = ROOT / "files"
 STATE_PATH = ROOT / "state.json"
 ACCESS_PATH = ROOT / "access.key"
+ACCOUNTS_PATH = ROOT / "access.json"
+SESSIONS_PATH = ROOT / "sessions.json"
 SECRET_PATH = ROOT / "auth.secret"
 COOKIE_NAME = "shareboard_auth"
 COOKIE_MAX_AGE = 30 * 24 * 60 * 60
@@ -48,6 +50,8 @@ STATE = None
 AUTH_SECRET = b""
 AUTH_TOKENS = []
 ACCESS_KEYS = []
+ACCOUNTS = []
+SESSIONS = {}
 FAILS = {}
 BANNED = set()
 F2B = set()
@@ -157,7 +161,18 @@ textarea {
 #files a { flex: 1; color: inherit; font-weight: 600; overflow-wrap: anywhere; }
 #files .empty, #history .empty { border-top: 0; color: var(--muted); }
 #history { list-style: none; padding: 0; margin: 8px 0 0; }
-#history li { padding: 6px 0; border-top: 1px solid var(--line); }
+#history li, #key-list li { padding: 6px 0; border-top: 1px solid var(--line); }
+#key-list { list-style: none; padding: 0; margin: 8px 0 0; }
+#new-key {
+  flex: 1;
+  min-width: 8rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font: inherit;
+  background: transparent;
+  color: inherit;
+}
 .boards { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .boards button.active { background: var(--accent); color: var(--accent-text); border-color: transparent; }
 #board-name {
@@ -174,7 +189,10 @@ textarea {
 </head>
 <body>
 <main>
-  <h1>共享板</h1>
+  <div class="row">
+    <h1>共享板</h1>
+    <button id="logout" type="button">退出</button>
+  </div>
   <p class="lead">有密钥的人看到的是同一块板，可以增加、命名、删除多个文字版面，也能修改文字和附件。</p>
   <section>
     <div class="row">
@@ -214,6 +232,17 @@ textarea {
     <p id="upload-status" class="hint"></p>
     <ul id="files"></ul>
   </section>
+  <section id="admin" hidden>
+    <div class="row">
+      <h2>密钥</h2>
+    </div>
+    <div class="row">
+      <input id="new-key" type="password" maxlength="200" placeholder="新密钥" autocomplete="off">
+      <button id="add-key" type="button">增加密钥</button>
+    </div>
+    <p id="key-status" class="hint"></p>
+    <ul id="key-list"></ul>
+  </section>
 </main>
 <script>
 const textEl = document.getElementById("text");
@@ -234,6 +263,8 @@ let saveTimer = 0;
 const nameEl = document.getElementById("board-name");
 const editorEl = document.getElementById("editor");
 const emptyBoardEl = document.getElementById("empty-board");
+const adminEl = document.getElementById("admin");
+const keyStatusEl = document.getElementById("key-status");
 
 function setStatus(msg) { statusEl.textContent = msg; }
 function setUploadStatus(msg) { uploadStatusEl.textContent = msg; }
@@ -384,6 +415,56 @@ function apply(data, opts) {
   }
   rev = data.rev;
   renderFiles(data.files);
+  const isAdmin = !!(data.me && data.me.admin);
+  adminEl.hidden = !isAdmin;
+  if (isAdmin) loadKeys();
+}
+
+function renderKeys(items) {
+  const ul = document.getElementById("key-list");
+  ul.replaceChildren();
+  for (const item of items) {
+    const li = document.createElement("li");
+    const label = document.createElement("span");
+    const role = item.admin ? "管理员" : "普通";
+    const state = item.enabled ? "有效" : "已失效";
+    label.textContent = item.key_mask + " · " + role + " · " + state;
+    li.appendChild(label);
+    if (item.enabled && !item.last_admin) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "danger";
+      button.textContent = "设为失效";
+      button.addEventListener("click", function () { disableKey(item.id, item.key_mask); });
+      li.appendChild(button);
+    }
+    ul.appendChild(li);
+  }
+}
+
+async function loadKeys() {
+  try {
+    const res = await fetch("/api/keys", {cache: "no-store"});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "加载失败");
+    renderKeys(data.keys || []);
+  } catch (err) {
+    keyStatusEl.textContent = "密钥列表加载失败：" + err.message;
+  }
+}
+
+async function disableKey(id, mask) {
+  if (!window.confirm("把密钥「" + mask + "」设为失效？失效后不能再进入。")) return;
+  keyStatusEl.textContent = "正在设置…";
+  try {
+    const res = await fetch("/api/keys/" + encodeURIComponent(id) + "/disable", {method: "POST"});
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "设置失败");
+    renderKeys(data.keys || []);
+    keyStatusEl.textContent = "已设为失效";
+  } catch (err) {
+    keyStatusEl.textContent = err.message;
+  }
 }
 
 async function pull() {
@@ -468,6 +549,12 @@ document.getElementById("clear").addEventListener("click", function () {
   textEl.dispatchEvent(new Event("input"));
 });
 
+document.getElementById("logout").addEventListener("click", async function () {
+  if (dirty) await save();
+  await fetch("/api/logout", {method: "POST"});
+  location.replace("/");
+});
+
 document.getElementById("add-board").addEventListener("click", async function () {
   if (dirty) await save();
   setStatus("正在新增…");
@@ -488,6 +575,30 @@ document.getElementById("add-board").addEventListener("click", async function ()
     setStatus("已新增");
   } catch (err) {
     setStatus("新增失败：" + err.message);
+  }
+});
+
+document.getElementById("add-key").addEventListener("click", async function () {
+  const input = document.getElementById("new-key");
+  const value = input.value.trim();
+  if (!value) {
+    keyStatusEl.textContent = "请输入新密钥";
+    return;
+  }
+  keyStatusEl.textContent = "正在增加…";
+  try {
+    const res = await fetch("/api/keys", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({key: value})
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "增加失败");
+    input.value = "";
+    renderKeys(data.keys || []);
+    keyStatusEl.textContent = "已增加";
+  } catch (err) {
+    keyStatusEl.textContent = err.message;
   }
 });
 
@@ -737,8 +848,9 @@ document.getElementById("gate").addEventListener("submit", async function (ev) {
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({key: document.getElementById("key").value})
     });
+    const data = await res.json().catch(function () { return {}; });
     if (!res.ok) {
-      status.textContent = "密钥不正确";
+      status.textContent = data.error || "密钥不正确";
       return;
     }
     location.reload();
@@ -1064,17 +1176,94 @@ def token_for(key):
     return None
 
 
-def load_access():
-    global AUTH_SECRET, AUTH_TOKENS, ACCESS_KEYS
+def rebuild_tokens():
+    global ACCESS_KEYS, AUTH_TOKENS
+    enabled = [account for account in ACCOUNTS if account["enabled"]]
+    ACCESS_KEYS = [account["key"] for account in enabled]
+    AUTH_TOKENS = [
+        hmac.new(AUTH_SECRET, key.encode("utf-8"), hashlib.sha256).hexdigest()
+        for key in ACCESS_KEYS
+    ]
+
+
+def save_accounts():
+    payload = [
+        {
+            "id": account["id"],
+            "key": account["key"],
+            "admin": account["admin"],
+            "enabled": account["enabled"],
+            "created_at": account["created_at"],
+        }
+        for account in ACCOUNTS
+    ]
+    tmp = ACCOUNTS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, ACCOUNTS_PATH)
+
+
+def accounts_public():
+    enabled_admins = sum(1 for account in ACCOUNTS if account["admin"] and account["enabled"])
+    return [
+        {
+            "id": account["id"],
+            "key_mask": mask_key(account["key"]),
+            "admin": account["admin"],
+            "enabled": account["enabled"],
+            "created_at": account["created_at"],
+            "last_admin": account["admin"] and account["enabled"] and enabled_admins == 1,
+        }
+        for account in ACCOUNTS
+    ]
+
+
+def read_accounts():
+    if ACCOUNTS_PATH.is_file():
+        data = json.loads(ACCOUNTS_PATH.read_text(encoding="utf-8"))
+        accounts = []
+        if not isinstance(data, list):
+            raise SystemExit("bad access.json")
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            key = item.get("key")
+            account_id = item.get("id")
+            if not isinstance(key, str) or not key.strip():
+                continue
+            if not isinstance(account_id, str) or not BOARD_ID_RE.fullmatch(account_id):
+                continue
+            accounts.append({
+                "id": account_id,
+                "key": key,
+                "admin": bool(item.get("admin")),
+                "enabled": bool(item.get("enabled")),
+                "created_at": item.get("created_at"),
+            })
+        if not accounts:
+            raise SystemExit("empty access.json")
+        return accounts
     if not ACCESS_PATH.is_file():
         raise SystemExit("missing %s" % ACCESS_PATH)
-    keys = []
+    accounts = []
     for line in ACCESS_PATH.read_text(encoding="utf-8").splitlines():
         item = line.strip()
-        if item and not item.startswith("#"):
-            keys.append(item)
-    if not keys:
+        if not item or item.startswith("#"):
+            continue
+        accounts.append({
+            "id": secrets.token_hex(8),
+            "key": item,
+            "admin": False,
+            "enabled": True,
+            "created_at": None,
+        })
+    if not accounts:
         raise SystemExit("empty %s" % ACCESS_PATH)
+    return accounts
+
+
+def load_access():
+    global AUTH_SECRET, ACCOUNTS
     if SECRET_PATH.is_file():
         AUTH_SECRET = SECRET_PATH.read_bytes()
     else:
@@ -1083,19 +1272,133 @@ def load_access():
         os.chmod(SECRET_PATH, 0o600)
     if len(AUTH_SECRET) < 16:
         raise SystemExit("auth secret is too short")
-    ACCESS_KEYS = keys
-    AUTH_TOKENS = [
-        hmac.new(AUTH_SECRET, key.encode("utf-8"), hashlib.sha256).hexdigest()
-        for key in keys
-    ]
+    ACCOUNTS = read_accounts()
+    if not ACCOUNTS_PATH.is_file():
+        save_accounts()
+    rebuild_tokens()
+    load_sessions()
+    if not AUTH_TOKENS:
+        raise SystemExit("no enabled keys")
+
+
+def same_secret(left, right):
+    if len(left) != len(right):
+        return False
+    return hmac.compare_digest(left, right)
+
+
+def find_account_by_key(raw):
+    for account in ACCOUNTS:
+        if same_secret(account["key"], raw):
+            return account
+    return None
+
+
+def load_sessions():
+    global SESSIONS
+    SESSIONS = {}
+    if not SESSIONS_PATH.is_file():
+        return
+    try:
+        data = json.loads(SESSIONS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    now = time.time()
+    if not isinstance(data, dict):
+        return
+    for token, item in data.items():
+        if not isinstance(token, str) or not isinstance(item, dict):
+            continue
+        expires = item.get("expires")
+        account_id = item.get("account_id")
+        if not isinstance(expires, (int, float)) or expires <= now:
+            continue
+        if not isinstance(account_id, str):
+            continue
+        SESSIONS[token] = {"account_id": account_id, "expires": expires}
+
+
+def save_sessions():
+    tmp = SESSIONS_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(SESSIONS), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SESSIONS_PATH)
+
+
+def create_session(account):
+    token = secrets.token_urlsafe(32)
+    SESSIONS[token] = {"account_id": account["id"], "expires": time.time() + COOKIE_MAX_AGE}
+    save_sessions()
+    return token
+
+
+def drop_session(token):
+    if token in SESSIONS:
+        del SESSIONS[token]
+        save_sessions()
+
+
+def account_for_cookie(cookie_value):
+    record = SESSIONS.get(cookie_value or "")
+    if not record or record["expires"] <= time.time():
+        return None
+    for account in ACCOUNTS:
+        if account["id"] == record["account_id"] and account["enabled"]:
+            return account
+    return None
 
 
 def actor_mask(cookie_value):
-    for key in ACCESS_KEYS:
-        digest = hmac.new(AUTH_SECRET, key.encode("utf-8"), hashlib.sha256).hexdigest()
-        if hmac.compare_digest(cookie_value or "", digest):
-            return mask_key(key)
-    return "未知"
+    account = account_for_cookie(cookie_value)
+    if account is None:
+        return "未知"
+    return mask_key(account["key"])
+
+
+def add_account(raw):
+    if not isinstance(raw, str):
+        raise ValueError("密钥无效")
+    raw = raw.strip()
+    if not raw or len(raw) > 200 or any(ch in raw for ch in "\r\n\x00"):
+        raise ValueError("密钥无效")
+    with AUTH_LOCK:
+        if find_account_by_key(raw) is not None:
+            raise ValueError("这个密钥已经存在")
+        ACCOUNTS.append({
+            "id": secrets.token_hex(8),
+            "key": raw,
+            "admin": False,
+            "enabled": True,
+            "created_at": now_iso(),
+        })
+        save_accounts()
+        rebuild_tokens()
+        return accounts_public()
+
+
+def disable_account(account_id):
+    with AUTH_LOCK:
+        target = None
+        enabled_admins = 0
+        for account in ACCOUNTS:
+            if account["admin"] and account["enabled"]:
+                enabled_admins += 1
+            if account["id"] == account_id:
+                target = account
+        if target is None:
+            return None
+        if target["admin"] and target["enabled"] and enabled_admins <= 1:
+            raise ValueError("不能让最后一位管理员失效")
+        if target["enabled"]:
+            target["enabled"] = False
+            save_accounts()
+            rebuild_tokens()
+            expired = [token for token, item in SESSIONS.items() if item["account_id"] == target["id"]]
+            for token in expired:
+                del SESSIONS[token]
+            if expired:
+                save_sessions()
+        return accounts_public()
 
 
 def normalize_ip(raw):
@@ -1262,14 +1565,31 @@ class Handler(BaseHTTPRequestHandler):
         return found
 
     def _authed(self):
-        got = self._cookies().get(COOKIE_NAME, "")
-        for token in AUTH_TOKENS:
-            if hmac.compare_digest(got, token):
-                return True
-        return False
+        return self._account() is not None
 
     def _deny(self):
         self._json(401, {"error": "需要密钥"})
+
+    def _account(self):
+        with AUTH_LOCK:
+            return account_for_cookie(self._cookies().get(COOKIE_NAME, ""))
+
+    def _state(self):
+        with LOCK:
+            view = view_unlocked()
+        account = self._account()
+        view["me"] = {
+            "admin": bool(account and account["admin"]),
+            "key_mask": mask_key(account["key"]) if account else "",
+        }
+        return view
+
+    def _require_admin(self):
+        account = self._account()
+        if account is None or not account["admin"]:
+            self._json(403, {"error": "需要管理员密钥"})
+            return None
+        return account
 
     def do_GET(self):
         if self._guard() is None:
@@ -1290,9 +1610,15 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed():
             self._deny()
             return
+        if path == "/api/keys":
+            if self._require_admin() is None:
+                return
+            with AUTH_LOCK:
+                listed = accounts_public()
+            self._json(200, {"keys": listed})
+            return
         if path == "/api/state":
-            with LOCK:
-                self._json(200, view_unlocked())
+            self._json(200, self._state())
             return
         if path.startswith("/files/"):
             fid = path[len("/files/"):]
@@ -1380,7 +1706,7 @@ class Handler(BaseHTTPRequestHandler):
         if view is None:
             self._json(404, {"error": "没有这个版面"})
             return
-        self._json(200, view)
+        self._json(200, self._state())
 
     def _rename_board(self, board_id):
         if not BOARD_ID_RE.fullmatch(board_id):
@@ -1397,7 +1723,7 @@ class Handler(BaseHTTPRequestHandler):
         if view is None:
             self._json(404, {"error": "没有这个版面"})
             return
-        self._json(200, view)
+        self._json(200, self._state())
 
     def _create_board(self):
         payload = self._read_json(4096)
@@ -1408,7 +1734,42 @@ class Handler(BaseHTTPRequestHandler):
         except QuotaError as exc:
             self._json(413, {"error": str(exc)})
             return
-        self._json(200, view)
+        self._json(200, self._state())
+
+    def _add_key(self):
+        if self._require_admin() is None:
+            return
+        payload = self._read_json(4096)
+        if payload is None:
+            return
+        try:
+            listed = add_account(payload.get("key"))
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)})
+            return
+        self._json(200, {"keys": listed})
+
+    def _disable_key(self, path):
+        if self._require_admin() is None:
+            return
+        prefix = "/api/keys/"
+        suffix = "/disable"
+        if not (path.startswith(prefix) and path.endswith(suffix)):
+            self._json(404, {"error": "没有这个密钥"})
+            return
+        account_id = path[len(prefix):-len(suffix)]
+        if not BOARD_ID_RE.fullmatch(account_id):
+            self._json(404, {"error": "没有这个密钥"})
+            return
+        try:
+            listed = disable_account(account_id)
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)})
+            return
+        if listed is None:
+            self._json(404, {"error": "没有这个密钥"})
+            return
+        self._json(200, {"keys": listed})
 
     def _login(self, ip):
         body = self._read_body(4096)
@@ -1420,8 +1781,27 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": "格式不正确"})
             return
         key = payload.get("key") if isinstance(payload, dict) else None
-        token = token_for(key) if isinstance(key, str) else None
-        if token is None:
+        if not isinstance(key, str):
+            if register_failure(ip) == "ban":
+                self._json(403, {"error": "禁止访问"})
+            else:
+                self._json(401, {"error": "密钥不正确"})
+            return
+        with AUTH_LOCK:
+            account = find_account_by_key(key)
+            if account is None:
+                status = "missing"
+                token = None
+            elif not account["enabled"]:
+                status = "disabled"
+                token = None
+            else:
+                status = "ok"
+                token = create_session(account)
+        if status == "disabled":
+            self._json(401, {"error": "密钥已失效"})
+            return
+        if status != "ok":
             if register_failure(ip) == "ban":
                 self._json(403, {"error": "禁止访问"})
             else:
@@ -1434,7 +1814,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.send_header(
             "Set-Cookie",
-            "%s=%s; HttpOnly; Path=/; SameSite=Lax; Max-Age=%d" % (COOKIE_NAME, token, COOKIE_MAX_AGE),
+            "%s=%s; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=%d" % (COOKIE_NAME, token, COOKIE_MAX_AGE),
+        )
+        self._common()
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _logout(self):
+        with AUTH_LOCK:
+            drop_session(self._cookies().get(COOKIE_NAME, ""))
+        raw = b'{"ok": true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header(
+            "Set-Cookie",
+            "%s=; Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=0" % COOKIE_NAME,
         )
         self._common()
         self.end_headers()
@@ -1448,8 +1843,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/login":
             self._login(ip)
             return
+        if path == "/api/logout":
+            self._logout()
+            return
         if not self._authed():
             self._deny()
+            return
+        if path == "/api/keys":
+            self._add_key()
+            return
+        if path.startswith("/api/keys/") and path.endswith("/disable"):
+            self._disable_key(path)
             return
         if path == "/api/boards":
             self._create_board()
@@ -1462,7 +1866,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             items = parse_uploads(self.headers.get("Content-Type"), body)
-            self._json(200, add_files(items))
+            add_files(items)
+            self._json(200, self._state())
         except QuotaError as exc:
             self._json(413, {"error": str(exc)})
         except ValueError as exc:
@@ -1475,6 +1880,9 @@ class Handler(BaseHTTPRequestHandler):
             self._deny()
             return
         path = self._path()
+        if path == "/api/keys" or path.startswith("/api/keys/"):
+            self._json(405, {"error": "不能删除密钥"})
+            return
         board_prefix = "/api/boards/"
         if path.startswith(board_prefix):
             board_id = path[len(board_prefix):]
@@ -1485,7 +1893,7 @@ class Handler(BaseHTTPRequestHandler):
             if view is None:
                 self._json(404, {"error": "没有这个版面"})
                 return
-            self._json(200, view)
+            self._json(200, self._state())
             return
         prefix = "/api/files/"
         if not path.startswith(prefix):
@@ -1499,7 +1907,7 @@ class Handler(BaseHTTPRequestHandler):
         if view is None:
             self._json(404, {"error": "没有这个附件"})
             return
-        self._json(200, view)
+        self._json(200, self._state())
 
 
 class Server(ThreadingHTTPServer):

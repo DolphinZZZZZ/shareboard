@@ -2,8 +2,10 @@ __pycache__/
 *.pyc
 data/
 access.key
+access.json
 auth.secret
 auth.log
+sessions.json
 banlist.txt
 fail2ban-banned.txt
 state.json

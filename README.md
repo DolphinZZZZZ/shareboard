@@ -13,16 +13,18 @@ chmod 600 /var/lib/shareboard/access.key
 SHAREBOARD_ROOT=/var/lib/shareboard python3 app.py
 ```
 
-`access.key` 每行一把密钥。服务启动时读取。改密钥后需要重启进程。
+`access.key` 每行一把密钥，只在还没有 `access.json` 时用来导入。导入后的记录在 `access.json`。其中一把可以标成管理员。管理员能增加密钥、查看打码后的状态，并把密钥设为失效，但不能删除密钥。只剩最后一位有效管理员时，不能把自己设为失效。
 
-浏览器打开 `http://127.0.0.1:8787/`，输入密钥。正确的密钥会写入一个 30 天的 HttpOnly cookie。
+浏览器打开 `http://127.0.0.1:8787/`，输入密钥。登录后会留下一个 30 天的会话。页面上的「退出」会作废这次登录。
 
 ## 数据不要放进仓库
 
-下面这些是运行时生成的，包含正文、附件、密钥和封禁记录，不要提交：
+下面这些是运行时生成的，包含正文、附件、密钥、登录会话和封禁记录，不要提交：
 
 - `access.key`
+- `access.json`
 - `auth.secret`
+- `sessions.json`
 - `state.json`
 - `files/`
 - `auth.log`
